@@ -1,0 +1,119 @@
+#!/bin/bash
+set -euo pipefail
+
+root="${AGMAC_HOME:-$HOME/Library/Application Support/Antigravity for Mac}"
+port="${AGMAC_PORT:-45391}"
+state="$root/state"
+ca="$state/ca/ca-bundle.pem"
+proxy="http://127.0.0.1:$port"
+agyconnect="$root/agyconnect-2.3.5"
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+controller() { "$agyconnect" --dir "$state" --port "$port" "$@"; }
+
+health() {
+    curl -q --noproxy '*' -fsS --max-time 1 -D - -o /dev/null "$proxy/_agy_proxy_health" 2>/dev/null
+}
+
+own_proxy() {
+    local state_path tag
+    state_path="$(cd "$state" && pwd -P)" || return 1
+    tag="$(printf '%s' "$state_path" | shasum -a 256 | cut -c1-12)"
+    printf '%s\n' "$1" | tr -d '\r' | grep -iq "^X-Agy-Proxy-Dir: $tag$"
+}
+
+check_proxy() {
+    own_proxy "$1" || die "Port $port belongs to another proxy. Choose a free AGMAC_PORT."
+    [[ -f "$state/traffic_paused" ]] || die "Could not pause request logging."
+}
+
+start_proxy() {
+    local headers attempt
+    umask 077
+    mkdir -p "$state"
+    controller traffic --pause
+    if ! headers="$(health)"; then
+        if nc -z -G 1 127.0.0.1 "$port" 2>/dev/null; then
+            die "Port $port is in use. Choose a free AGMAC_PORT."
+        fi
+        controller up
+    fi
+    for attempt in {1..25}; do
+        if headers="$(health)"; then
+            check_proxy "$headers"
+            return
+        fi
+        sleep 0.2
+    done
+    die "Proxy startup failed on port $port."
+}
+
+ready() {
+    [[ -s "$state/vpn_state.json" ]] || die "Run antigravity-mac setup first."
+    start_proxy
+    local status attempt
+    for attempt in {1..15}; do
+        status="$(controller vpn status)"
+        if [[ "$status" == 'Enabled: true | Status: connected'* && -r "$ca" ]]; then
+            return
+        fi
+        sleep 1
+    done
+    die "No connected Xray route. Run antigravity-mac setup to refresh the pool."
+}
+
+proxy_env() {
+    export HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" https_proxy="$proxy"
+    export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+    export AGY_CA_CERT="$ca" SSL_CERT_FILE="$ca" NODE_EXTRA_CA_CERTS="$ca"
+    export NODE_USE_ENV_PROXY=1
+    unset ALL_PROXY all_proxy AG_LS_PROXY AGY_LLM_GATEWAY_PROXY_URL
+}
+
+case "${1:-help}" in
+    help|-h|--help)
+        echo 'Usage: antigravity-mac {setup [verified|fast|top100]|cli [agy args]|ide [app path]|status|stop}'
+        exit 0 ;;
+esac
+
+[[ -x "$agyconnect" ]] || die "Run bash install.sh first."
+[[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1024 && 10#$port <= 65535 )) ||
+    die "AGMAC_PORT must be between 1024 and 65535."
+
+case "$1" in
+    setup)
+        source_name="${2:-verified}"
+        case "$source_name" in verified|fast|top100) ;; *) die "Use verified, fast or top100."; esac
+        [[ -x "$state/bin/xray" ]] || controller install-xray
+        start_proxy
+        controller scan --source "$source_name" --limit 24 --concurrency 8 --timeout 5 --connect --top 3
+        ready ;;
+    cli)
+        shift
+        agy="${AGMAC_AGY:-$(command -v agy || true)}"
+        [[ -x "$agy" ]] || agy="$HOME/.local/bin/agy"
+        [[ -x "$agy" ]] || die "Install the official Antigravity CLI first."
+        ready
+        proxy_env
+        exec "$agy" "$@" ;;
+    ide)
+        bundle="${2:-${AGY_APP_PATH:-/Applications/Antigravity.app}}"
+        [[ -d "$bundle" ]] || die "Pass the path to your official Antigravity .app."
+        executable="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$bundle/Contents/Info.plist")"
+        if pgrep -U "$EUID" -x "$executable" >/dev/null; then
+            die "Quit the existing Antigravity window with Cmd+Q, then run this command again."
+        fi
+        ready
+        proxy_env
+        unset AGY_LLM_GATEWAY_PROXY_URL
+        exec /usr/bin/open -n -a "$bundle" \
+            --env "HTTP_PROXY=$proxy" --env "HTTPS_PROXY=$proxy" \
+            --env "http_proxy=$proxy" --env "https_proxy=$proxy" \
+            --env "NO_PROXY=$NO_PROXY" --env "no_proxy=$no_proxy" \
+            --env "AGY_CA_CERT=$ca" --env "SSL_CERT_FILE=$ca" --env "NODE_EXTRA_CA_CERTS=$ca" \
+            --env NODE_USE_ENV_PROXY=1 --env AGY_PROXY_ATTACHED=1 ;;
+    status) controller vpn status ;;
+    stop) controller down ;;
+    *) die "Unknown command. Run antigravity-mac help." ;;
+esac
